@@ -1,7 +1,7 @@
+gradio
 pillow
 requests
 google-genai
 pandas
 numpy
 matplotlib
-gradio

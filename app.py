@@ -1,5 +1,5 @@
 # ======================================================================
-# CÉLULA 1 — Configuração, acervo, capas e sinopses
+# CÉLULA 1 — CONFIGURAÇÃO, ACERVO, CAPAS E SINOPSES
 # ======================================================================
 
 import os, re, json, base64, textwrap, html, unicodedata, threading, hashlib, difflib, time
@@ -33,6 +33,15 @@ PESOS_AFINIDADE = {"conteudo": 0.45, "obras": 0.35, "estilo": 0.20}
 SHRINK_K = 2                         # "significância": poucas obras em comum => confiança menor
 ALFA_HIBRIDO, ALFA_COLD_START = 0.3, 0.15   # peso do colaborativo no híbrido (resto = conteúdo). Na validação com a base atual (pequena), mais conteúdo = melhor; suba o alfa quando houver mais leitores reais.
 LIMIAR_GEMEO, LIMIAR_MODERADO = 55.0, 30.0   # calibrados pela distribuição dos perfis-base (ver diagnóstico no fim da Célula 2B)
+
+# --- Visual: troque PALETA_ATIVA por "biblioteca", "floresta" ou "vinho" ---
+PALETA_ATIVA = "biblioteca"
+PALETAS = {
+    "biblioteca": {"bg": "#F7F3EC", "card": "#FFFFFF", "border": "#E4DBCB", "ink": "#1F2937", "muted": "#6B7280", "primary": "#1E3A5F", "primary_dark": "#14283F", "soft": "#EAF0F7", "soft_border": "#C5D3E3", "accent": "#C98A1B", "accent_dark": "#7A4E0B", "accent_soft": "#FBF1DC"},
+    "floresta":   {"bg": "#F5F6F0", "card": "#FFFFFF", "border": "#DDE2D3", "ink": "#1F2937", "muted": "#6B7280", "primary": "#1F5F4A", "primary_dark": "#143F31", "soft": "#E6F2EC", "soft_border": "#BBD9CA", "accent": "#C98A1B", "accent_dark": "#7A4E0B", "accent_soft": "#FBF1DC"},
+    "vinho":      {"bg": "#FAF5F2", "card": "#FFFFFF", "border": "#EAD9D2", "ink": "#2A1F24", "muted": "#6B5B61", "primary": "#7A1F3D", "primary_dark": "#521329", "soft": "#F7E9EE", "soft_border": "#E7C3CF", "accent": "#C98A1B", "accent_dark": "#7A4E0B", "accent_soft": "#FBF1DC"},
+}
+PAL = PALETAS.get(PALETA_ATIVA, PALETAS["biblioteca"])
 
 try:
     from google.colab import userdata
@@ -414,7 +423,7 @@ def buscar_sinopse_livro(titulo):
 print(f"✅ Célula 1 concluída! ({len(CATALOGO_LIVROS)} obras, {len(PERFIS_LEITORES)} perfis-base, Gradio {gr.__version__}). Avance para a Célula 2.")
 
 # ======================================================================
-# CÉLULA 2A — Busca de livros e modal
+# CÉLULA 2A — BUSCA DE LIVROS (IA + APIS) E MODAL
 # ======================================================================
 MAPA_CATEGORIAS_ESTILO = {
     "science fiction": ["Ficção Científica"], "sci-fi": ["Ficção Científica"], "ficção científica": ["Ficção Científica"],
@@ -574,12 +583,12 @@ def abrir_modal_para_livro(livro_dict, estante_dict):
     nota_inicial = estante_dict[titulo] if ja_na_estante else 0
     img_tag = f"<img src='{b64}' style='width:68px; height:98px; object-fit:cover; border-radius:6px; border:1px solid #CBD5E1;' />" if b64 else ""
     preview_html = f"""
-    <div style="display:flex; gap:14px; align-items:center; background:#F8FAFC; padding:12px; border-radius:10px; border:1px solid #E2E8F0;">
+    <div style="display:flex; gap:14px; align-items:center; background:var(--st-bg); padding:12px; border-radius:10px; border:1px solid #E2E8F0;">
         {img_tag}
         <div>
             <div style="font-weight:800; font-size:1.08rem; color:#0F172A !important; margin-bottom:4px;">{esc(titulo)}</div>
             <div style="font-size:0.92rem; color:#475569 !important; margin-bottom:6px;">Autor: {esc(autor)}</div>
-            <span style="display:inline-block; padding:2px 8px; border-radius:6px; font-size:0.78rem; font-weight:600; background:#EEF2FF; color:#312E81 !important; border:1px solid #C7D2FE;">🏷️ {esc(genero)}</span>
+            <span style="display:inline-block; padding:2px 8px; border-radius:6px; font-size:0.78rem; font-weight:600; background:var(--st-soft); color:var(--st-primary-dark) !important; border:1px solid var(--st-soft-border);">🏷️ {esc(genero)}</span>
         </div>
     </div>
     """
@@ -670,7 +679,7 @@ def buscar_livro_para_modal(pedido_usuario, usar_busca_ia, api_key_gemini, estan
 print("✅ Célula 2A concluída! Avance para a Célula 2B.")
 
 # ======================================================================
-# CÉLULA 2B — Núcleo de recomendação, validação, painel e CSV
+# CÉLULA 2B — NÚCLEO DE RECOMENDAÇÃO, VALIDAÇÃO, PAINEL E CSV
 # ======================================================================
 # =====================================================================
 # NÚCLEO DE RECOMENDAÇÃO (funções puras: sem Gradio, fáceis de testar e de levar para uma API web)
@@ -720,6 +729,12 @@ def similaridade_obras(livros_a, livros_b):
     cos = float(np.dot(ca, cb) / (na * nb)) if na > 0 and nb > 0 else 0.0
     significancia = len(comuns) / (len(comuns) + SHRINK_K)
     return max(0.0, cos) * significancia, comuns
+
+def atributos_em_comum(livros_a, tags_a, livros_b, tags_b, n=3):
+    """Atributos que os DOIS leitores valorizam (peso positivo nos dois perfis), do mais forte ao mais fraco."""
+    va, vb = vetor_conteudo(livros_a, tags_a), vetor_conteudo(livros_b, tags_b)
+    comuns = [(k, min(va[k], vb[k])) for k in va if k in vb and va[k] > 0 and vb[k] > 0]
+    return [k for k, _ in sorted(comuns, key=lambda x: (-x[1], x[0]))[:n]]
 
 def calcular_afinidade(livros_a, tags_a, livros_b, tags_b, pesos=None):
     pesos = pesos or PESOS_AFINIDADE
@@ -837,7 +852,7 @@ def avaliar_leave_one_out(base=None, k=3, k_vizinhos=3, min_livros=3, nota_min=N
 def gerar_card_estante_html(item):
     b64 = MAPA_CAPAS_B64.get(item["titulo"], "")
     return f"""
-    <div style="background:#EEF2FF; border:2px solid #4338CA; border-radius:12px; padding:10px; text-align:center; display:flex; flex-direction:column; justify-content:space-between;">
+    <div style="background:var(--st-soft); border:2px solid var(--st-primary); border-radius:12px; padding:10px; text-align:center; display:flex; flex-direction:column; justify-content:space-between;">
         <img src="{b64}" alt="{esc(item['titulo'])}" style="width:100%; height:195px; object-fit:cover; border-radius:7px; margin-bottom:8px; background:#E2E8F0;" />
         <div>
             <div style="font-size:0.88rem; font-weight:700; color:#0F172A !important; margin-bottom:2px;">{esc(item['titulo'])}</div>
@@ -870,7 +885,7 @@ def renderizar_minha_estante_html(estante_dict, modo_ordenacao):
         blocos = []
         for genero in sorted(grupos, key=lambda g: g.lower()):
             livros_g = sorted(grupos[genero], key=lambda x: x["titulo"].lower())
-            header = f"<div style='margin:22px 0 12px 0; padding:10px 16px; background:#EEF2FF; border-left:5px solid #4338CA; border-radius:8px; display:flex; justify-content:space-between;'><span style='font-size:1.05rem; font-weight:700; color:#1E1B4B !important;'>🏷️ {esc(genero)}</span><span style='font-size:0.86rem; font-weight:600; color:#4338CA !important;'>{len(livros_g)} livro(s)</span></div>"
+            header = f"<div style='margin:22px 0 12px 0; padding:10px 16px; background:var(--st-soft); border-left:5px solid var(--st-primary); border-radius:8px; display:flex; justify-content:space-between;'><span style='font-size:1.05rem; font-weight:700; color:var(--st-primary-dark) !important;'>🏷️ {esc(genero)}</span><span style='font-size:0.86rem; font-weight:600; color:var(--st-primary) !important;'>{len(livros_g)} livro(s)</span></div>"
             blocos.append(header + grade(livros_g))
         return "".join(blocos)
     if modo_ordenacao == "nota_group":
@@ -880,7 +895,7 @@ def renderizar_minha_estante_html(estante_dict, modo_ordenacao):
         blocos = []
         for nota in sorted(grupos, reverse=True):
             livros_n = sorted(grupos[nota], key=lambda x: x["titulo"].lower())
-            header = f"<div style='margin:22px 0 12px 0; padding:10px 16px; background:#FFFBEB; border-left:5px solid #F59E0B; border-radius:8px; display:flex; justify-content:space-between;'><span style='font-size:1.05rem; font-weight:700; color:#78350F !important;'>{'⭐' * nota} ({nota} estrela(s))</span><span style='font-size:0.86rem; font-weight:600; color:#B45309 !important;'>{len(livros_n)} livro(s)</span></div>"
+            header = f"<div style='margin:22px 0 12px 0; padding:10px 16px; background:var(--st-accent-soft); border-left:5px solid var(--st-accent); border-radius:8px; display:flex; justify-content:space-between;'><span style='font-size:1.05rem; font-weight:700; color:var(--st-accent-dark) !important;'>{'⭐' * nota} ({nota} estrela(s))</span><span style='font-size:0.86rem; font-weight:600; color:var(--st-accent-dark) !important;'>{len(livros_n)} livro(s)</span></div>"
             blocos.append(header + grade(livros_n))
         return "".join(blocos)
     return ""
@@ -911,6 +926,9 @@ def comparar_perfil_individual(nome_a, estante_dict, tags_a, nome_b, livros_b, t
                  f"📚 Obras em comum: <b>{r['obras']}%</b> • 🎨 Perfil de estilo: <b>{r['conteudo']}%</b> • 🏷️ Preferências declaradas: <b>{r['estilo']}%</b></div></div>")
     itens_comuns = [f"**{esc_md(c)}**" for c in [*r["comuns"], *r["tags_comuns"]]]
     lista_comuns = ", ".join(itens_comuns) if itens_comuns else "*Nenhum item em comum.*"
+    em_comum = atributos_em_comum(estante_dict, tags_a, mapa_b, tags_b)
+    if em_comum:
+        lista_comuns += f"\n\n🎯 **O que vocês dois valorizam:** {', '.join(esc_md(x) for x in em_comum)}"
     recs = sorted([(t, n) for t, n in mapa_b.items() if t not in estante_dict and n >= NOTA_MIN_RECOMENDAR], key=lambda x: (-x[1], x[0]))
     nb, na = esc_md(nome_b), esc_md(nome_a)
     lista_rec = "\n".join(f"- 📖 **{esc_md(t)}** — {'⭐' * n} por {nb}" for t, n in recs) if recs else f"*{na} já leu todos os livros que {nb} recomenda (nota ≥ {NOTA_MIN_RECOMENDAR})!*"
@@ -930,7 +948,8 @@ def buscar_top3_gemeos(nome_a, estante_dict, tags_a):
     blocos = [
         f"<div style='flex:1; min-width:210px; background:#FFF; border:1px solid #10B981; border-radius:10px; padding:12px; color:#0F172A !important;'>"
         f"<div style='font-weight:700; color:#065F46 !important;'>{medalhas[i]} {esc(r['nome'])} — {r['geral']}%</div>"
-        f"<div style='font-size:0.86rem; color:#0F172A !important;'>Obras em comum: {r['obras']}% • Estilo: {r['conteudo']}%</div></div>"
+        f"<div style='font-size:0.86rem; color:#0F172A !important;'>Obras em comum: {r['obras']}% • Estilo: {r['conteudo']}%</div>"
+        f"<div style='font-size:0.82rem; margin-top:4px; color:#475569 !important;'>🎯 Em comum: {esc(', '.join(atributos_em_comum(estante_dict, tags_a, r['livros'], base[r['nome']]['tags'])) or '—')}</div></div>"
         for i, r in enumerate(top3)
     ]
     card_html = f"<div style='border-left:6px solid #10B981; background:#ECFDF5; padding:20px; border-radius:12px; color:#0F172A !important;'><h2 style='margin:0 0 12px 0; color:#0F172A !important;'>🏆 Top-3 Gêmeos Literários</h2><div style='display:flex; gap:12px; flex-wrap:wrap;'>{''.join(blocos)}</div></div>"
@@ -996,15 +1015,15 @@ def gerar_painel_b2b():
     livro_lider = contagem_livros.most_common(1)[0][0] if contagem_livros else "-"
     kpi_html = f"""
     <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap:14px; margin-bottom:16px;">
-        <div style="background:#EEF2FF; border-left:5px solid #4F46E5; padding:16px; border-radius:12px;"><div style="font-size:0.85rem; color:#312E81 !important; font-weight:700;">LEITORES NA BASE</div><div style="font-size:1.8rem; font-weight:800; color:#0F172A !important;">{len(base)}</div></div>
-        <div style="background:#ECFDF5; border-left:5px solid #10B981; padding:16px; border-radius:12px;"><div style="font-size:0.85rem; color:#065F46 !important; font-weight:700;">OBRAS NO ACERVO</div><div style="font-size:1.8rem; font-weight:800; color:#0F172A !important;">{len(CATALOGO_LIVROS)}</div></div>
-        <div style="background:#FFFBEB; border-left:5px solid #F59E0B; padding:16px; border-radius:12px;"><div style="font-size:0.85rem; color:#92400E !important; font-weight:700;">MÉDIA DE AVALIAÇÃO</div><div style="font-size:1.8rem; font-weight:800; color:#0F172A !important;">⭐ {media_notas} / 5.0</div></div>
-        <div style="background:#F5F3FF; border-left:5px solid #7C3AED; padding:16px; border-radius:12px;"><div style="font-size:0.85rem; color:#4C1D95 !important; font-weight:700;">MAIOR CONVERGÊNCIA</div><div style="font-size:1.15rem; font-weight:800; color:#0F172A !important; margin-top:6px;">{esc(livro_lider)}</div></div>
+        <div style="background:var(--st-soft); border-left:5px solid var(--st-primary); padding:16px; border-radius:12px;"><div style="font-size:0.85rem; color:var(--st-primary-dark) !important; font-weight:700;">LEITORES NA BASE</div><div style="font-size:1.8rem; font-weight:800; color:#0F172A !important;">{len(base)}</div></div>
+        <div style="background:var(--st-accent-soft); border-left:5px solid var(--st-accent); padding:16px; border-radius:12px;"><div style="font-size:0.85rem; color:var(--st-accent-dark) !important; font-weight:700;">OBRAS NO ACERVO</div><div style="font-size:1.8rem; font-weight:800; color:#0F172A !important;">{len(CATALOGO_LIVROS)}</div></div>
+        <div style="background:var(--st-soft); border-left:5px solid var(--st-primary); padding:16px; border-radius:12px;"><div style="font-size:0.85rem; color:var(--st-primary-dark) !important; font-weight:700;">MÉDIA DE AVALIAÇÃO</div><div style="font-size:1.8rem; font-weight:800; color:#0F172A !important;">⭐ {media_notas} / 5.0</div></div>
+        <div style="background:var(--st-accent-soft); border-left:5px solid var(--st-accent); padding:16px; border-radius:12px;"><div style="font-size:0.85rem; color:var(--st-accent-dark) !important; font-weight:700;">MAIOR CONVERGÊNCIA</div><div style="font-size:1.15rem; font-weight:800; color:#0F172A !important; margin-top:6px;">{esc(livro_lider)}</div></div>
     </div>
     """
-    fig = Figure(figsize=(11, 4.2), facecolor="#FFFFFF")   # Figure direta (sem pyplot): sem vazamento de memória entre sessões
+    fig = Figure(figsize=(11, 4.2), facecolor=PAL["card"])   # Figure direta (sem pyplot): sem vazamento de memória entre sessões
     ax1, ax2 = fig.subplots(1, 2)
-    for ax, dados_top, titulo_ax, cor in [(ax1, contagem_livros.most_common(6), "Obras Mais Presentes", "#4F46E5"), (ax2, contagem_estilos.most_common(6), "Estilos Predominantes", "#10B981")]:
+    for ax, dados_top, titulo_ax, cor in [(ax1, contagem_livros.most_common(6), "Obras Mais Presentes", PAL["primary"]), (ax2, contagem_estilos.most_common(6), "Estilos Predominantes", PAL["accent"])]:
         if dados_top:
             ax.barh([x[0][:20] for x in reversed(dados_top)], [x[1] for x in reversed(dados_top)], color=cor, height=0.6)
             ax.set_title(titulo_ax, fontsize=11, fontweight="bold", color="#0F172A")
@@ -1119,40 +1138,66 @@ def rodar_validacao(k):
 print("✅ Célula 2B concluída! Agora clique em Play na Célula 3.")
 
 # ======================================================================
-# CÉLULA 3 — Interface
+# CÉLULA 3 — INTERFACE (GRADIO)
 # ======================================================================
 import inspect
 
-CUSTOM_CSS = """
-.gradio-container, .gradio-container * { color-scheme: light !important; }
-.gradio-container { max-width: 1240px !important; margin: auto !important; background-color: #FFFFFF !important; color: #0F172A !important; padding-bottom: 84px !important; }
-.gradio-container label, .gradio-container label span, .gradio-container .prose, .gradio-container .prose p, .gradio-container .prose li, .gradio-container .prose strong, .gradio-container .prose em, .gradio-container .prose h1, .gradio-container .prose h2, .gradio-container .prose h3, .gradio-container .prose h4, .gradio-container input, .gradio-container textarea, .gradio-container select, .gradio-container [role="option"], .gradio-container .label-wrap span, .gradio-container .caption-label { color: #0F172A !important; }
-.gradio-container input, .gradio-container textarea, .gradio-container select, .gradio-container .wrap, .gradio-container .block { background-color: #FFFFFF !important; }
-.gradio-container input, .gradio-container textarea, .gradio-container select { border: 1px solid #CBD5E1 !important; }
-.gradio-container button.primary, .gradio-container button.primary span { color: #FFFFFF !important; }
-.gradio-container button.secondary, .gradio-container button.secondary span { color: #0F172A !important; background-color: #F1F5F9 !important; border: 1px solid #CBD5E1 !important; }
+_CSS_BASE = """
+/* 1) Variáveis do Gradio e do app (uma única paleta, vinda de PAL). */
+:root, .dark, .gradio-container {
+  --st-bg:@@bg@@; --st-card:@@card@@; --st-border:@@border@@; --st-ink:@@ink@@; --st-muted:@@muted@@;
+  --st-primary:@@primary@@; --st-primary-dark:@@primary_dark@@; --st-soft:@@soft@@; --st-soft-border:@@soft_border@@;
+  --st-accent:@@accent@@; --st-accent-dark:@@accent_dark@@; --st-accent-soft:@@accent_soft@@;
+  --body-background-fill:@@bg@@ !important; --background-fill-primary:@@card@@ !important; --background-fill-secondary:@@bg@@ !important;
+  --block-background-fill:@@card@@ !important; --block-border-color:@@border@@ !important; --border-color-primary:@@border@@ !important;
+  --body-text-color:@@ink@@ !important; --body-text-color-subdued:@@muted@@ !important;
+  --block-title-text-color:@@ink@@ !important; --block-label-text-color:@@primary_dark@@ !important; --block-label-background-fill:@@soft@@ !important;
+  --input-background-fill:#FFFFFF !important; --input-border-color:@@border@@ !important;
+  --checkbox-label-background-fill:@@card@@ !important; --checkbox-label-background-fill-hover:@@soft@@ !important; --checkbox-label-background-fill-selected:@@primary@@ !important;
+  --checkbox-label-text-color:@@ink@@ !important; --checkbox-label-text-color-selected:#FFFFFF !important;
+  --checkbox-label-border-color:@@border@@ !important; --checkbox-label-border-color-selected:@@primary@@ !important;
+  --button-primary-background-fill:@@primary@@ !important; --button-primary-background-fill-hover:@@primary_dark@@ !important; --button-primary-text-color:#FFFFFF !important; --button-primary-border-color:@@primary@@ !important;
+  --button-secondary-background-fill:@@soft@@ !important; --button-secondary-background-fill-hover:@@soft_border@@ !important; --button-secondary-text-color:@@primary_dark@@ !important; --button-secondary-border-color:@@soft_border@@ !important;
+  --color-accent:@@primary@@ !important; --color-accent-soft:@@soft@@ !important; --link-text-color:@@primary@@ !important; --slider-color:@@primary@@ !important;
+  --table-even-background-fill:@@card@@ !important; --table-odd-background-fill:@@bg@@ !important; --table-border-color:@@border@@ !important;
+}
+html { color-scheme: light; }
+body, .gradio-container { background:@@bg@@ !important; color:@@ink@@; }
+.gradio-container { max-width: 1240px !important; margin: auto !important; }
 
-/* Barra de abas fixa na parte inferior */
-.gradio-container .tab-nav { position: fixed !important; bottom: 0 !important; left: 0 !important; right: 0 !important; background: #FFFFFF !important; border-top: 1px solid #CBD5E1 !important; box-shadow: 0 -4px 20px rgba(15, 23, 42, 0.1) !important; z-index: 900 !important; display: flex !important; justify-content: center !important; gap: 8px !important; padding: 8px 12px !important; margin: 0 !important; }
-.gradio-container .tab-nav button { color: #475569 !important; font-weight: 600 !important; font-size: 0.94rem !important; padding: 10px 14px !important; border-radius: 10px !important; border: none !important; background: transparent !important; }
-.gradio-container .tab-nav button.selected { background: #EEF2FF !important; color: #4338CA !important; font-weight: 700 !important; border-bottom: 3px solid #4338CA !important; }
+/* 2) Garantias (caso a versão do Gradio use outros nomes de variável). */
+.gradio-container button.primary, .gradio-container button.primary span { background:@@primary@@ !important; border-color:@@primary@@ !important; color:#FFFFFF !important; }
+.gradio-container button.primary:hover { background:@@primary_dark@@ !important; }
+.gradio-container button.secondary, .gradio-container button.secondary span { background:@@soft@@ !important; color:@@primary_dark@@ !important; border:1px solid @@soft_border@@ !important; }
+.gradio-container button[role="tab"] { color:@@muted@@ !important; font-weight:600 !important; }
+.gradio-container button[role="tab"][aria-selected="true"] { color:@@primary@@ !important; border-bottom-color:@@primary@@ !important; font-weight:700 !important; }
+.gradio-container .wrap label.selected, .gradio-container label.selected { background:@@primary@@ !important; border-color:@@primary@@ !important; }
+.gradio-container label.selected span { color:#FFFFFF !important; }
 
+/* 3) Componentes do app. */
 .top-header-box { position: relative !important; }
-.header-banner { background: linear-gradient(135deg, #1E1B4B 0%, #312E81 55%, #4338CA 100%) !important; padding: 24px 70px 24px 26px; border-radius: 16px; margin-bottom: 12px; }
+.header-banner { background: linear-gradient(135deg, @@primary_dark@@ 0%, @@primary@@ 100%) !important; border-bottom: 4px solid @@accent@@; padding: 24px 70px 24px 26px; border-radius: 16px; margin-bottom: 12px; }
 .header-banner h1, .header-banner p { color: #FFFFFF !important; margin: 0; }
 .header-banner h1 { font-size: 1.75rem; font-weight: 800; margin-bottom: 6px; }
-#btn-copy-catalog, #btn-gear-api { position: absolute !important; right: 16px !important; width: 34px !important; min-width: 34px !important; height: 34px !important; padding: 0 !important; border-radius: 9px !important; background: rgba(255,255,255,0.16) !important; border: 1px solid rgba(255,255,255,0.3) !important; color: #FFFFFF !important; z-index: 25 !important; }
+#btn-copy-catalog, #btn-gear-api { position: absolute !important; right: 16px !important; width: 34px !important; min-width: 34px !important; height: 34px !important; padding: 0 !important; border-radius: 9px !important; background: rgba(255,255,255,0.16) !important; border: 1px solid rgba(255,255,255,0.35) !important; color: #FFFFFF !important; z-index: 25 !important; }
 #btn-copy-catalog { top: 14px !important; }
 #btn-gear-api { top: 54px !important; }
 
 .modal-backdrop-layer { position: fixed !important; inset: 0 !important; background: rgba(15, 23, 42, 0.65) !important; backdrop-filter: blur(2px) !important; z-index: 1000 !important; display: flex !important; align-items: center !important; justify-content: center !important; padding: 16px !important; }
-.modal-dialog-card { background: #FFFFFF !important; border-radius: 16px !important; max-width: 460px !important; width: 100% !important; padding: 20px !important; box-shadow: 0 20px 40px rgba(0,0,0,0.3) !important; border: 1px solid #CBD5E1 !important; }
+.modal-dialog-card { background: @@card@@ !important; border-radius: 16px !important; max-width: 460px !important; width: 100% !important; padding: 20px !important; box-shadow: 0 20px 40px rgba(0,0,0,0.3) !important; border: 1px solid @@border@@ !important; }
 .star-row { justify-content: center !important; gap: 8px !important; margin: 10px 0 4px 0 !important; }
-.star-btn { width: 48px !important; min-width: 48px !important; height: 48px !important; padding: 0 !important; font-size: 2rem !important; border-radius: 10px !important; background: #F8FAFC !important; border: 1px solid #E2E8F0 !important; }
-.star-empty, .star-empty span { color: #94A3B8 !important; }
-.star-filled, .star-filled span { color: #F59E0B !important; background: #FFFBEB !important; border-color: #F59E0B !important; }
-.api-drawer-box, .sinopse-box { background: #F8FAFC !important; border: 1px solid #CBD5E1 !important; border-radius: 12px !important; padding: 14px 18px !important; }
+.star-btn, .star-btn span { width: 48px !important; min-width: 48px !important; height: 48px !important; padding: 0 !important; font-size: 2rem !important; border-radius: 10px !important; }
+.gradio-container button.star-empty, .gradio-container button.star-empty span { background:@@bg@@ !important; border:1px solid @@border@@ !important; color:#A8A29E !important; }
+.gradio-container button.star-filled, .gradio-container button.star-filled span { background:@@accent_soft@@ !important; border:1px solid @@accent@@ !important; color:@@accent@@ !important; }
+.api-drawer-box, .sinopse-box { background: @@card@@ !important; border: 1px solid @@border@@ !important; border-radius: 12px !important; padding: 14px 18px !important; }
 """
+CUSTOM_CSS = _CSS_BASE
+for _k, _v in PAL.items():
+    CUSTOM_CSS = CUSTOM_CSS.replace(f"@@{_k}@@", _v)
+assert "@@" not in CUSTOM_CSS
+
+# Força o tema claro (o app é desenhado para ele). Sem isso, quem usa modo escuro no celular via uma tela "meio escura".
+JS_FORCAR_CLARO = """() => { const u = new URL(window.location); if (u.searchParams.get('__theme') !== 'light') { u.searchParams.set('__theme', 'light'); window.location.replace(u.href); } }"""
 
 JS_COPIAR_CLIPBOARD = """
 (codigo) => {
@@ -1167,12 +1212,12 @@ JS_COPIAR_CLIPBOARD = """
 
 ESTANTE_INICIAL = {"Duna": 5, "1984": 5, "Recursão": 4, "Projeto Hail Mary": 5}
 
-# Compatibilidade entre versões do Gradio: em algumas, theme/css ficam no Blocks(); em outras, no launch().
-_TEMA = gr.themes.Soft(primary_hue="indigo", neutral_hue="slate")
-if "css" in inspect.signature(gr.Blocks.launch).parameters:
-    BLOCKS_KW, LAUNCH_KW = {}, dict(theme=_TEMA, css=CUSTOM_CSS)
-else:
-    BLOCKS_KW, LAUNCH_KW = dict(theme=_TEMA, css=CUSTOM_CSS), {}
+# Compatibilidade entre versões do Gradio: em algumas, theme/css/js ficam no Blocks(); em outras, no launch().
+_TEMA = gr.themes.Soft(primary_hue="indigo", neutral_hue="slate")   # as cores reais vêm das variáveis CSS acima
+BLOCKS_KW, LAUNCH_KW = {}, {}
+_params_launch = inspect.signature(gr.Blocks.launch).parameters
+for _nome, _valor in (("theme", _TEMA), ("css", CUSTOM_CSS), ("js", JS_FORCAR_CLARO)):
+    (LAUNCH_KW if _nome in _params_launch else BLOCKS_KW)[_nome] = _valor
 
 # =====================================================================
 # HANDLERS (funções nomeadas; os de seleção usam `evt: gr.SelectData`, sem o qual o Gradio não injeta o evento)
@@ -1249,7 +1294,7 @@ with gr.Blocks(title="ShelfTwin", **BLOCKS_KW) as demo:
     with gr.Group(visible=False) as modal_avaliacao:
         with gr.Column(elem_classes="modal-backdrop-layer"):
             with gr.Column(elem_classes="modal-dialog-card"):
-                gr.HTML("<div style='background:#312E81; color:#FFFFFF !important; padding:12px 16px; border-radius:10px; font-weight:700; margin-bottom:12px;'>📖 Livro encontrado:</div>")
+                gr.HTML("<div style='background:var(--st-primary-dark); color:#FFFFFF !important; padding:12px 16px; border-radius:10px; font-weight:700; margin-bottom:12px;'>📖 Livro encontrado:</div>")
                 modal_preview_html = gr.HTML()
                 gr.HTML("<div style='text-align:center; font-weight:700; margin-top:14px; color:#0F172A !important;'>Qual nota você dá para esta leitura?</div>")
                 with gr.Row(elem_classes="star-row"):
