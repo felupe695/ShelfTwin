@@ -4,3 +4,4 @@ google-genai
 pandas
 numpy
 matplotlib
+gradio
