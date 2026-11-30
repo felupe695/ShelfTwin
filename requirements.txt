@@ -1,0 +1,6 @@
+pillow
+requests
+google-genai
+pandas
+numpy
+matplotlib
