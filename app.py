@@ -54,6 +54,7 @@ try:
     CHAVE_GOOGLE_BOOKS = userdata.get("GOOGLE_BOOKS_API_KEY") or ""
 except Exception:
     CHAVE_GOOGLE_BOOKS = ""
+MYMEMORY_EMAIL = os.environ.get("MYMEMORY_EMAIL", "")   # opcional: e-mail para o MyMemory aumentar a cota diária de tradução (~5 mil -> ~50 mil caracteres)
 CHAVE_GOOGLE_BOOKS = CHAVE_GOOGLE_BOOKS or os.environ.get("GOOGLE_BOOKS_API_KEY", "")   # opcional, mas evita o limite (429) do Google Books em hospedagem compartilhada
 
 LOCK_DADOS = threading.RLock()
@@ -462,6 +463,44 @@ def _resumo_wikipedia(titulo_pt, titulo_orig, autor):
                 return limpar_html(ext)
     return ""
 
+_PT_STOP = {"de", "da", "do", "das", "dos", "que", "um", "uma", "em", "para", "com", "não", "os", "as", "se", "ele", "ela", "por", "mais", "seu", "sua", "é", "na", "no"}
+_EN_STOP = {"the", "and", "of", "to", "in", "is", "his", "her", "he", "she", "that", "with", "for", "as", "by", "an", "who", "on", "from", "are", "was", "it", "their"}
+def parece_portugues(texto):
+    palavras = re.findall(r"[a-záéíóúâêôãõçà]+", (texto or "").lower())
+    return sum(p in _PT_STOP for p in palavras) >= sum(p in _EN_STOP for p in palavras)
+
+def cortar_texto(t, n):
+    if len(t) <= n:
+        return t
+    c = t[:n]
+    i = max(c.rfind(". "), c.rfind("! "), c.rfind("? "))
+    return c[:i + 1] if i > n * 0.5 else c.rsplit(" ", 1)[0] + "..."
+
+def traduzir_para_pt(texto):
+    """Traduz EN -> PT-BR pelo MyMemory (API pública, sem chave; limite de 500 bytes por pedido, então traduz em blocos de frases)."""
+    if not texto:
+        return ""
+    blocos, atual = [], ""
+    for frase in re.split(r"(?<=[.!?])\s+", texto.strip()):
+        if atual and len(atual) + len(frase) + 1 > 450:
+            blocos.append(atual)
+            atual = frase
+        else:
+            atual = f"{atual} {frase}".strip()
+    if atual:
+        blocos.append(atual)
+    saida = []
+    for bloco in blocos[:3]:
+        params = {"q": bloco[:480], "langpair": "en|pt-BR"}
+        if MYMEMORY_EMAIL:
+            params["de"] = MYMEMORY_EMAIL
+        d = _get_json("https://api.mymemory.translated.net/get", params, 6, "mymemory") or {}
+        t = (d.get("responseData") or {}).get("translatedText", "")
+        if not t or "MYMEMORY WARNING" in t.upper() or str(d.get("responseStatus")) != "200":
+            return ""
+        saida.append(html.unescape(t))
+    return " ".join(saida)
+
 def buscar_sinopse_livro(titulo):
     if not titulo:
         return "*Clique em uma capa recomendada para ler a sinopse.*"
@@ -501,14 +540,22 @@ def buscar_sinopse_livro(titulo):
         if not sinopse:
             sinopse = _resumo_wikipedia(titulo, titulo_orig, autor_base if autor_conhecido else "")
             fonte = "Wikipédia" if sinopse else ""
+    # tradução para português (Open Library / Wikipédia em inglês)
+    if sinopse and not parece_portugues(sinopse):
+        pt = traduzir_para_pt(cortar_texto(sinopse, 600))
+        if pt:
+            sinopse, fonte = pt, f"{fonte} · tradução automática"
+        elif titulo in SINOPSES_BASE:
+            sinopse, fonte, offline = SINOPSES_BASE[titulo], "Resumo do acervo (tradução indisponível)", True
+        else:
+            fonte = f"{fonte} (em inglês)"
     # 4) resumo do acervo (offline)
     if not sinopse and titulo in SINOPSES_BASE:
         sinopse, fonte, offline = SINOPSES_BASE[titulo], "Resumo do acervo (as APIs de detalhes não responderam)", True
         _FALHAS_API[titulo] = time.time()
     if not sinopse:
         sinopse = "Sinopse detalhada indisponível para esta edição no momento."
-    if len(sinopse) > 650:
-        sinopse = sinopse[:647].rsplit(" ", 1)[0] + "..."
+    sinopse = cortar_texto(sinopse, 700)
     detalhes = [x for x in [f"📅 **Ano:** {esc_md(ano)}" if ano else "", f"📄 **Páginas:** {esc_md(paginas)}" if paginas else "", f"🏢 **Editora:** {esc_md(editora)}" if editora else "", f"🔎 **Fonte:** {esc_md(fonte)}" if fonte else ""] if x]
     linha_meta = " • ".join(detalhes) if detalhes else "📚 **Edição Catalogada**"
     resultado = f"#### 📖 {esc_md(titulo)}\n**Autor:** {esc_md(autor_base)}\n\n{linha_meta}\n\n---\n{esc_md(sinopse)}"
