@@ -6,7 +6,7 @@ import os, re, json, base64, textwrap, html, unicodedata, threading, hashlib, di
 from io import BytesIO
 from collections import Counter, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import urlparse
+from urllib.parse import urlparse, quote
 import requests
 import numpy as np
 import pandas as pd
@@ -50,6 +50,11 @@ except Exception:
     CHAVE_COLAB = ""
 CHAVE_COLAB = CHAVE_COLAB or os.environ.get("GEMINI_API_KEY", "")   # Hugging Face Spaces: cadastre como "Secret" (só vale se PERMITIR_CHAVE_DO_SERVIDOR=True)
 EM_SPACES = bool(os.environ.get("SPACE_ID"))
+try:
+    CHAVE_GOOGLE_BOOKS = userdata.get("GOOGLE_BOOKS_API_KEY") or ""
+except Exception:
+    CHAVE_GOOGLE_BOOKS = ""
+CHAVE_GOOGLE_BOOKS = CHAVE_GOOGLE_BOOKS or os.environ.get("GOOGLE_BOOKS_API_KEY", "")   # opcional, mas evita o limite (429) do Google Books em hospedagem compartilhada
 
 LOCK_DADOS = threading.RLock()
 UA = {"User-Agent": "ShelfTwinApp/9.0"}
@@ -355,27 +360,107 @@ _PADRAO_LIXO = re.compile(r"\b(summary|study guide|workbook|sparknotes|cliffsnot
 def eh_edicao_lixo(info):
     return bool(_PADRAO_LIXO.search(f"{info.get('title', '')} {info.get('subtitle', '')}"))
 
+_BLOQUEIO = {}
+
+def _get_json(url, params=None, timeout=5, rotulo=""):
+    """GET com 1 nova tentativa em caso de 429; registra o status no log (útil para diagnosticar no Render)."""
+    if time.time() < _BLOQUEIO.get(rotulo, 0):   # serviço em 429: não insiste por 60 s (a demo segue para a próxima fonte)
+        return None
+    for tentativa in range(2):
+        try:
+            r = requests.get(url, params=params, headers=UA, timeout=timeout)
+            if r.status_code == 429 and tentativa == 0:
+                time.sleep(1.0)
+                continue
+            if r.status_code == 429:
+                _BLOQUEIO[rotulo] = time.time() + 60
+            if r.status_code == 200:
+                return r.json()
+            print(f"[{rotulo}] HTTP {r.status_code}")
+            return None
+        except Exception as e:
+            print(f"[{rotulo}] erro: {type(e).__name__}")
+            return None
+    return None
+
 def gb_buscar(q, lang=None, max_results=5):
     params = {"q": q, "maxResults": max_results, "printType": "books"}
     if lang:
         params["langRestrict"] = lang
-    for tentativa in range(2):
-        try:
-            r = requests.get("https://www.googleapis.com/books/v1/volumes", params=params, headers=UA, timeout=6)
-            if r.status_code == 429 and tentativa == 0:
-                time.sleep(1.2)
-                continue
-            if r.status_code == 200:
-                return r.json().get("items", []) or []
-            return []
-        except Exception:
-            return []
-    return []
+    if CHAVE_GOOGLE_BOOKS:
+        params["key"] = CHAVE_GOOGLE_BOOKS
+    dados = _get_json("https://www.googleapis.com/books/v1/volumes", params, 6, "google-books")
+    return (dados or {}).get("items", []) or []
 
 def limpar_html(txt):
     txt = re.sub(r"<\s*(br|/p|/li|/div)\s*/?>", " ", txt or "", flags=re.I)
     txt = html.unescape(re.sub(r"<[^>]+>", "", txt))
     return re.sub(r"\s+", " ", txt).strip()
+
+# Resumos curtos (escritos para este projeto) usados SÓ se todas as APIs falharem, para a demo nunca ficar sem texto.
+SINOPSES_BASE = {
+ "Duna": "Em um futuro distante, a família Atreides recebe o controle de Arrakis, um planeta desértico e perigoso, única fonte da especiaria que sustenta o império. Entre intrigas políticas, religião e ecologia, o jovem Paul precisa sobreviver e descobrir seu destino.",
+ "1984": "Na Oceania, o Partido vigia todos pelo olhar do Grande Irmão e reescreve a história. Winston Smith, funcionário do governo, começa a duvidar do sistema e arrisca tudo por liberdade e verdade.",
+ "O Problema dos 3 Corpos": "Durante a Revolução Cultural chinesa, um contato secreto com uma civilização alienígena é estabelecido. Décadas depois, cientistas investigam mortes misteriosas e um jogo de realidade virtual ligado a um sistema com três sóis.",
+ "Neuromancer": "Case, hacker que perdeu a capacidade de navegar no ciberespaço, é contratado para um último trabalho por um misterioso empregador. Um clássico cyberpunk de corporações, inteligências artificiais e submundo high-tech.",
+ "Admirável Mundo Novo": "Em uma sociedade futurista em que as pessoas são geradas em laboratório, condicionadas desde cedo e anestesiadas pelo prazer, um visitante criado fora desse sistema questiona o preço da felicidade imposta.",
+ "Fahrenheit 451": "Num futuro em que livros são proibidos e queimados, o bombeiro Guy Montag começa a questionar seu trabalho ao conhecer quem ainda valoriza as ideias e passa a arriscar tudo pela leitura.",
+ "A Paciente Silenciosa": "Alicia Berenson, pintora, é acusada de matar o marido e para de falar. O psicoterapeuta Theo Faber se obceca por entender seu silêncio, em um suspense psicológico cheio de reviravoltas.",
+ "Garota Exemplar": "No dia do quinto aniversário de casamento, Amy desaparece. Nick, o marido, vira o principal suspeito, enquanto a mídia e a investigação revelam um casamento bem menos perfeito do que parecia.",
+ "A Garota no Trem": "Rachel observa diariamente, do trem, um casal que imagina perfeito. Quando a mulher desaparece, ela se envolve na investigação, mas sua memória confusa a torna uma testemunha pouco confiável.",
+ "O Colecionador": "Frederick, um solitário que coleciona borboletas, sequestra a jovem estudante de arte Miranda e a mantém presa em sua casa, numa história perturbadora sobre obsessão e controle.",
+ "O Nome do Vento": "Kvothe, lendário e agora recluso, conta a própria história: de órfão numa trupe de artistas a prodígio da Universidade, em busca de magia, música e respostas sobre quem destruiu sua família.",
+ "O Hobbit": "O hobbit Bilbo Bolseiro é arrastado por Gandalf e treze anões numa jornada para recuperar um tesouro guardado pelo dragão Smaug, descobrindo uma coragem que nunca imaginou ter.",
+ "O Caminho dos Reis": "Em Roshar, tempestades devastadoras moldam o mundo. Kaladin, Shallan e Dalinar, de origens distintas, se veem presos em guerras, segredos e poderes antigos prestes a retornar.",
+ "O Feiticeiro de Terramar": "Ged, jovem de talento prodigioso para a magia, comete um erro de orgulho na escola de feiticeiros e libera uma sombra que o persegue, numa jornada de amadurecimento pelo arquipélago de Terramar.",
+ "Recursão": "Uma epidemia de síndrome de memória falsa leva uma policial e uma neurocientista a investigar uma tecnologia capaz de reviver memórias, com consequências que ameaçam a própria realidade.",
+ "Matéria Escura": "O físico Jason Dessen é sequestrado e acorda num mundo em que sua vida é diferente da que conhecia. Para voltar para casa, precisa atravessar versões alternativas da própria existência.",
+ "Projeto Hail Mary": "Um homem acorda sozinho numa nave, sem lembrar quem é nem por que está lá. Aos poucos, descobre que a sobrevivência da humanidade depende de sua missão e de um aliado improvável.",
+ "Hábitos Atômicos": "James Clear apresenta um método prático para formar bons hábitos e abandonar os ruins, mostrando como pequenas mudanças diárias geram resultados extraordinários ao longo do tempo.",
+ "Sapiens": "Yuval Noah Harari percorre a história da humanidade, da Revolução Cognitiva à era tecnológica, discutindo como mitos compartilhados, agricultura e ciência moldaram nossas sociedades.",
+ "Rápido e Devagar": "Daniel Kahneman descreve dois sistemas de pensamento, um intuitivo e rápido, outro lento e deliberado, e mostra como vieses afetam julgamentos e decisões do dia a dia.",
+ "O Iluminado": "Jack Torrance aceita ser zelador de um hotel isolado durante o inverno com a família. Enquanto o hotel desperta forças sinistras, seu filho Danny, com dons sobrenaturais, percebe o perigo crescente.",
+ "Drácula": "Jonathan Harker viaja à Transilvânia para negociar com o Conde Drácula e descobre uma ameaça sobrenatural. Contada em cartas e diários, a história acompanha a luta para deter o vampiro.",
+ "Cem Anos de Solidão": "A saga da família Buendía na cidade fictícia de Macondo atravessa gerações entre amores, guerras e solidão, misturando o real e o fantástico na obra-prima do realismo mágico.",
+ "Crime e Castigo": "O estudante Raskólnikov comete um assassinato convencido de que um grande propósito o justifica. Atormentado pela culpa e perseguido por um investigador, enfrenta a própria consciência."
+}
+_FALHAS_API = {}   # título -> instante da última falha total das APIs (evita esperar timeouts a cada clique)
+
+def _descricao_open_library(isbn, titulo, autor):
+    chave_obra = None
+    if isbn:
+        d = _get_json(f"https://openlibrary.org/isbn/{isbn}.json", None, 5, "openlibrary-isbn")
+        obras = (d or {}).get("works") or []
+        if obras:
+            chave_obra = obras[0].get("key")
+    if not chave_obra:
+        d = _get_json("https://openlibrary.org/search.json", {"q": f"{titulo} {autor}".strip(), "limit": 1, "fields": "key"}, 5, "openlibrary-search")
+        docs = (d or {}).get("docs") or []
+        if docs:
+            chave_obra = docs[0].get("key")
+    if not chave_obra:
+        return ""
+    w = _get_json(f"https://openlibrary.org{chave_obra}.json", None, 5, "openlibrary-work")
+    desc = (w or {}).get("description")
+    if isinstance(desc, dict):
+        desc = desc.get("value")
+    if not isinstance(desc, str):
+        return ""
+    desc = re.split(r"\r?\n-{3,}|\r?\n\s*\(\[source\]", desc)[0]
+    desc = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", desc)   # links em markdown
+    return limpar_html(desc)
+
+def _resumo_wikipedia(titulo_pt, titulo_orig, autor):
+    sobrenome = normalizar_texto(autor).split()[-1] if autor and "informado" not in autor and normalizar_texto(autor) else ""
+    for lang, termo in (("pt", f"{titulo_pt} {autor} livro"), ("en", f"{titulo_orig} {autor} novel")):
+        d = _get_json(f"https://{lang}.wikipedia.org/w/api.php", {"action": "query", "list": "search", "srsearch": termo, "srlimit": 3, "format": "json"}, 5, f"wikipedia-{lang}")
+        for hit in ((d or {}).get("query") or {}).get("search", []):
+            pagina = quote(hit.get("title", "").replace(" ", "_"), safe="")
+            r = _get_json(f"https://{lang}.wikipedia.org/api/rest_v1/page/summary/{pagina}", None, 5, "wikipedia-resumo")
+            ext = (r or {}).get("extract", "")
+            if len(ext) > 120 and (not sobrenome or sobrenome in normalizar_texto(ext)) and re.search(r"livro|romance|novela|obra|novel|book", ext, re.I):
+                return limpar_html(ext)
+    return ""
 
 def buscar_sinopse_livro(titulo):
     if not titulo:
@@ -384,39 +469,50 @@ def buscar_sinopse_livro(titulo):
         return CACHE_SINOPSES[titulo]
     meta = INDICE_TITULOS.get(titulo)
     autor_base = meta.get("autor", "Autor não informado") if meta else "Autor não informado"
+    autor_conhecido = "informado" not in autor_base and "esconhecido" not in autor_base
     titulo_orig = (meta.get("alt") or [titulo])[0] if meta else titulo
-    consultas = []
-    if autor_base and "informado" not in autor_base:
-        consultas.append((f'intitle:"{titulo}" inauthor:"{autor_base}"', "pt"))
-    else:
-        consultas.append((f'intitle:"{titulo}"', "pt"))
-    if meta and meta.get("isbn"):
-        consultas.append((f"isbn:{meta['isbn']}", None))
-    consultas.append((f'intitle:"{titulo_orig}"' + (f' inauthor:"{autor_base}"' if "informado" not in autor_base else ""), "en"))
+    isbn = (meta or {}).get("isbn") or ""
 
-    sinopse, ano, paginas, editora = "", "", "", ""
-    for q, lang in consultas:
-        for item in gb_buscar(q, lang):
-            info = item.get("volumeInfo", {})
-            if eh_edicao_lixo(info) or not info.get("description"):
-                continue
-            if not autores_similares(autor_base, " ".join(info.get("authors", []))):
-                continue
-            sinopse = limpar_html(info["description"])
-            autor_base = ", ".join(info.get("authors", [autor_base]))
-            ano, paginas, editora = (info.get("publishedDate") or "")[:4], str(info.get("pageCount") or ""), info.get("publisher") or ""
-            break
-        if sinopse:
-            break
-    encontrou = bool(sinopse)
+    sinopse, ano, paginas, editora, fonte, offline = "", "", "", "", "", False
+    recente = time.time() - _FALHAS_API.get(titulo, 0) < 120 and titulo in SINOPSES_BASE
+    if not recente:
+        # 1) Google Books
+        consultas = [(f'intitle:"{titulo}"' + (f' inauthor:"{autor_base}"' if autor_conhecido else ""), "pt")]
+        if isbn:
+            consultas.append((f"isbn:{isbn}", None))
+        consultas.append((f'intitle:"{titulo_orig}"' + (f' inauthor:"{autor_base}"' if autor_conhecido else ""), "en"))
+        for q, lang in consultas:
+            for item in gb_buscar(q, lang):
+                info = item.get("volumeInfo", {})
+                if eh_edicao_lixo(info) or not info.get("description"):
+                    continue
+                if not autores_similares(autor_base, " ".join(info.get("authors", []))):
+                    continue
+                sinopse, fonte = limpar_html(info["description"]), "Google Books"
+                autor_base = ", ".join(info.get("authors", [autor_base]))
+                ano, paginas, editora = (info.get("publishedDate") or "")[:4], str(info.get("pageCount") or ""), info.get("publisher") or ""
+                break
+            if sinopse:
+                break
+        # 2) Open Library  3) Wikipédia
+        if not sinopse:
+            sinopse = _descricao_open_library(isbn, titulo_orig, autor_base if autor_conhecido else "")
+            fonte = "Open Library" if sinopse else ""
+        if not sinopse:
+            sinopse = _resumo_wikipedia(titulo, titulo_orig, autor_base if autor_conhecido else "")
+            fonte = "Wikipédia" if sinopse else ""
+    # 4) resumo do acervo (offline)
+    if not sinopse and titulo in SINOPSES_BASE:
+        sinopse, fonte, offline = SINOPSES_BASE[titulo], "Resumo do acervo (as APIs de detalhes não responderam)", True
+        _FALHAS_API[titulo] = time.time()
     if not sinopse:
         sinopse = "Sinopse detalhada indisponível para esta edição no momento."
-    if len(sinopse) > 550:
-        sinopse = sinopse[:547].rsplit(" ", 1)[0] + "..."
-    detalhes = [x for x in [f"📅 **Ano:** {esc_md(ano)}" if ano else "", f"📄 **Páginas:** {esc_md(paginas)}" if paginas else "", f"🏢 **Editora:** {esc_md(editora)}" if editora else ""] if x]
+    if len(sinopse) > 650:
+        sinopse = sinopse[:647].rsplit(" ", 1)[0] + "..."
+    detalhes = [x for x in [f"📅 **Ano:** {esc_md(ano)}" if ano else "", f"📄 **Páginas:** {esc_md(paginas)}" if paginas else "", f"🏢 **Editora:** {esc_md(editora)}" if editora else "", f"🔎 **Fonte:** {esc_md(fonte)}" if fonte else ""] if x]
     linha_meta = " • ".join(detalhes) if detalhes else "📚 **Edição Catalogada**"
     resultado = f"#### 📖 {esc_md(titulo)}\n**Autor:** {esc_md(autor_base)}\n\n{linha_meta}\n\n---\n{esc_md(sinopse)}"
-    if encontrou:   # não "congela" falhas temporárias (ex.: limite de requisições)
+    if fonte and not offline:   # só guarda resultado vindo de API; falhas temporárias não ficam "congeladas"
         CACHE_SINOPSES[titulo] = resultado
     return resultado
 
