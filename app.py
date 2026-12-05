@@ -20,11 +20,14 @@ import gradio as gr
 # =====================================================================
 LINK_PUBLICO = True                  # True = share=True (link público). Em True, o botão 📖 exporta só os perfis-base.
 PERMITIR_CHAVE_DO_SERVIDOR = False   # False = visitantes precisam usar a PRÓPRIA chave Gemini (a sua nunca é exposta nem consumida)
+USAR_CHAVE_DO_SERVIDOR_NA_TRADUCAO = True   # a chave do servidor (variável GEMINI_API_KEY) traduz as sinopses; ela nunca vai para o navegador, e cada livro é traduzido uma única vez (cache)
+PREAQUECER_SINOPSES = True                  # ao iniciar, busca e traduz as sinopses do acervo em segundo plano (só se houver chave do servidor)
 MODELOS_GEMINI = ("gemini-2.5-flash", "gemini-2.5-flash-lite")  # confira os modelos vigentes na documentação do Gemini
 
 MAX_CATALOGO, MAX_LEITORES, MAX_TAGS = 300, 500, 80
 MAX_LIVROS_POR_LEITOR, MAX_LINHAS_CSV, MAX_BYTES_CSV = 200, 5000, 1_000_000
 LIMITE_REQ_POR_MIN = 15              # buscas externas/IA por sessão
+USAR_CHAVE_DO_SERVIDOR_NA_TRADUCAO = True   # se GEMINI_API_KEY existir no servidor, ela é usada SÓ para traduzir sinopses (até 30/min, resultado guardado em cache). Não vale para a busca por IA.
 
 # --- Modelo de afinidade (veja a validação leave-one-out na aba 📊 Painel B2B) ---
 NOTA_NEUTRA = 3                      # nota 3 = neutro; 4-5 = gostou; 1-2 = não gostou
@@ -150,6 +153,22 @@ def resolver_chave(chave_usuario):
     if c:
         return c
     return CHAVE_COLAB if PERMITIR_CHAVE_DO_SERVIDOR else ""
+
+def chave_para_traducao(chave_usuario):
+    """Chave do visitante; se não houver, a do servidor (limitada, só para traduzir sinopses curtas)."""
+    c = (chave_usuario or "").strip()
+    if c:
+        return c
+    if USAR_CHAVE_DO_SERVIDOR_NA_TRADUCAO and CHAVE_COLAB and not excedeu_limite("servidor-traducao", 30):
+        return CHAVE_COLAB
+    return ""
+
+def chave_para_traducao(chave_usuario):
+    """Chave usada só para traduzir sinopses: a do usuário (se colou na ⚙️) ou, se permitido, a do servidor."""
+    c = (chave_usuario or "").strip()
+    if c:
+        return c
+    return CHAVE_COLAB if USAR_CHAVE_DO_SERVIDOR_NA_TRADUCAO else ""
 
 def copiar_base():
     """Cópia da base de leitores (evita 'dictionary changed size during iteration' com várias sessões)."""
@@ -609,7 +628,7 @@ def buscar_sinopse_livro(titulo, chave_gemini=""):
     idioma, txt_pt = (detectar_idioma(sinopse) if sinopse else "pt"), ""
     if sinopse and idioma != "pt":
         nome_idioma = NOME_IDIOMA.get(idioma, idioma)
-        txt_pt, via_trad, motivo_trad = traduzir_para_pt(cortar_texto(sinopse, 600), idioma, chave_gemini)
+        txt_pt, via_trad, motivo_trad = traduzir_para_pt(cortar_texto(sinopse, 600), idioma, chave_para_traducao(chave_gemini))
         if txt_pt:
             sinopse, fonte = txt_pt, f"{fonte} · traduzido do {nome_idioma} ({via_trad})"
         elif titulo in SINOPSES_BASE:
@@ -1136,7 +1155,7 @@ def comparar_perfil_individual(nome_a, estante_dict, tags_a, nome_b, livros_b, t
     lista_rec = "\n".join(f"- 📖 **{esc_md(t)}** — {'⭐' * n} por {nb}" for t, n in recs) if recs else f"*{na} já leu todos os livros que {nb} recomenda (nota ≥ {NOTA_MIN_RECOMENDAR})!*"
     galeria_rec = [(MAPA_CAPAS[t], f"{t} ({'⭐' * n})") for t, n in recs if t in MAPA_CAPAS]
     titulos_rec = [t for t, _ in recs if t in MAPA_CAPAS]
-    return card_html, f"### 🤝 Em comum\n{lista_comuns}\n\n---\n### ✨ Sugestões\n{lista_rec}", galeria_rec, titulos_rec, (buscar_sinopse_livro(titulos_rec[0], resolver_chave(chave_gemini)) if titulos_rec else "*Sem sinopse.*")
+    return card_html, f"### 🤝 Em comum\n{lista_comuns}\n\n---\n### ✨ Sugestões\n{lista_rec}", galeria_rec, titulos_rec, (buscar_sinopse_livro(titulos_rec[0], chave_para_traducao(chave_gemini)) if titulos_rec else "*Sem sinopse.*")
 
 def buscar_top3_gemeos(nome_a, estante_dict, tags_a, chave_gemini=""):
     if not estante_dict and not tags_a:
@@ -1169,7 +1188,20 @@ def buscar_top3_gemeos(nome_a, estante_dict, tags_a, chave_gemini=""):
     else:
         linhas = "*Você já leu todos os favoritos deles!*"
     detalhes = f"### 🎯 Recomendações dos Seus Gêmeos\n{linhas}{nota_cold}"
-    return card_html, detalhes, galeria_rec, titulos_rec, (buscar_sinopse_livro(titulos_rec[0], resolver_chave(chave_gemini)) if titulos_rec else "*Sem sinopse.*")
+    return card_html, detalhes, galeria_rec, titulos_rec, (buscar_sinopse_livro(titulos_rec[0], chave_para_traducao(chave_gemini)) if titulos_rec else "*Sem sinopse.*")
+
+def preaquecer_sinopses():
+    """Em segundo plano: baixa e traduz as sinopses do acervo, para a demo abrir cada capa instantaneamente."""
+    chave = chave_para_traducao("")
+    if not (PREAQUECER_SINOPSES and chave):
+        return
+    for titulo in obter_titulos_disponiveis():
+        try:
+            buscar_sinopse_livro(titulo, chave)
+        except Exception as e:
+            print(f"[preaquecer] {type(e).__name__}")
+        time.sleep(2)
+    print(f"[preaquecer] concluído: {len(CACHE_SINOPSES)} sinopses em cache")
 
 # =====================================================================
 # PERFIS, CSV E PAINEL B2B
@@ -1439,7 +1471,7 @@ def ao_escolher_livro_para_editar(titulo, estante):
 def ao_clicar_capa_recomendada(titulos, chave, evt: gr.SelectData):
     idx = evt.index[0] if isinstance(evt.index, (tuple, list)) else evt.index
     if titulos and isinstance(idx, int) and 0 <= idx < len(titulos):
-        return buscar_sinopse_livro(titulos[idx], resolver_chave(chave))
+        return buscar_sinopse_livro(titulos[idx], chave_para_traducao(chave))
     return "*Sinopse indisponível.*"
 
 def confirmar_modal(livro_dict, nota, estante_dict, tags_atuais, modo_ord):
@@ -1654,4 +1686,5 @@ with gr.Blocks(title="ShelfTwin", **BLOCKS_KW) as demo:
         fn=importar_csv_leitores, inputs=[arquivo_csv_input, estado_estante],
         outputs=[status_csv, preset_b, out_kpis_b2b, out_plot_b2b, galeria_catalogo, livros_b, tags_b, tags_a])
 
+threading.Thread(target=preaquecer_sinopses, daemon=True).start()
 demo.launch(share=LINK_PUBLICO and not EM_SPACES, **LAUNCH_KW)   # em Spaces o site já é público; share só vale no Colab
